@@ -244,7 +244,7 @@
         "uid": "PBFA97CFB590B2093"
       },
       "gridPos": {
-        "h": 12,
+        "h": 13,
         "w": 12,
         "x": 0,
         "y": 1
@@ -256,7 +256,7 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "sort(avg_over_time((((cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"} unless on(pool_name, site_name, environment) (max by (pool_name, site_name, environment) (((max_over_time(cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[4m] offset -3m) > 0) and on(pool_name, site_name, environment, camera_id) (changes(push_time_seconds{name=\"cvs_camera_health_state\", environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[6m] offset -3m) > 0))) and on(pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"} == 0))) and on(pool_name, site_name, environment) group by (pool_name, site_name, environment) (cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"})) and on(pool_name, site_name, environment) (docker_version_tag == $cvs_version or docker_version_tag * (1 - ($cvs_version > bool 0)) > 0))[$__range:5m]) * 100)",
+          "expr": "sort(avg_over_time(((max by (pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}) unless on(pool_name, site_name, environment) (max by (pool_name, site_name, environment) (((max_over_time(cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[4m] offset -3m) > 0) and on(pool_name, site_name, environment, camera_id) (changes(push_time_seconds{name=\"cvs_camera_health_state\", environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[6m] offset -3m) > 0))) and on(pool_name, site_name, environment) (max by (pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}) == 0))) and on(pool_name, site_name, environment) group by (pool_name, site_name, environment) (cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}))[$__range:5m]) * 100 and on(pool_name, site_name, environment) (last_over_time(docker_version_tag[$__range:1h]) == $cvs_version or last_over_time(docker_version_tag[$__range:1h]) * (1 - ($cvs_version > bool 0)) > 0))",
           "legendFormat": "{{site_name}} / {{pool_name}}",
           "refId": "B",
           "instant": true
@@ -377,13 +377,13 @@
       "id": 24,
       "type": "timeseries",
       "title": "Daily Trend: Validity counting every cause vs camera/LAN time removed (overall avg)",
-      "description": "Daily overall averages. 'Validity % (every cause)' is the swimmer-count validity. 'Validity % (camera/LAN time removed)' is the same number once invalid time with a camera/LAN fault is taken out of the day, averaged over the pools that report camera health (the count above this panel); the every-cause line averages every selected pool. While both cover the same pools, the gap between the two lines is the validity lost to camera/LAN faults.",
+      "description": "Daily overall averages, one value per pool. 'Validity % (every cause, all pools)' is the swimmer-count validity of every selected pool. 'Validity % (every cause, camera-health pools)' is the same number for the pools that report camera health only, and 'Validity % (camera/LAN time removed)' is that number once invalid time with a camera/LAN fault is taken out of the day. The last two cover the same pools and samples, so the gap between them is the validity lost to camera/LAN faults. '% of pools reporting camera health' (dashed, right axis) is the share of the selected pools that those two lines average that day: while it is small, they describe those pools, not the fleet.",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
       "gridPos": {
-        "h": 9,
+        "h": 10,
         "w": 12,
         "x": 12,
         "y": 4
@@ -407,7 +407,22 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Validity % (every cause)"
+              "options": "Validity % (every cause, all pools)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "purple",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Validity % (every cause, camera-health pools)"
             },
             "properties": [
               {
@@ -429,6 +444,43 @@
                 "id": "color",
                 "value": {
                   "fixedColor": "blue",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "% of pools reporting camera health"
+            },
+            "properties": [
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 100
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "text",
                   "mode": "fixed"
                 }
               }
@@ -458,8 +510,20 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "avg(avg_over_time((cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"} and on(pool_name, site_name, environment) (docker_version_tag == $cvs_version or docker_version_tag * (1 - ($cvs_version > bool 0)) > 0))[1d:5m]) * 100)",
-          "legendFormat": "Validity % (every cause)",
+          "expr": "avg(avg_over_time(max by (pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"})[1d:5m]) * 100 and on(pool_name, site_name, environment) (last_over_time(docker_version_tag[1d:1h]) == $cvs_version or last_over_time(docker_version_tag[1d:1h]) * (1 - ($cvs_version > bool 0)) > 0))",
+          "legendFormat": "Validity % (every cause, all pools)",
+          "refId": "C",
+          "interval": "1d",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "editorMode": "code",
+          "expr": "avg(avg_over_time((max by (pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}) and on(pool_name, site_name, environment) group by (pool_name, site_name, environment) (cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}))[1d:5m]) * 100 and on(pool_name, site_name, environment) (last_over_time(docker_version_tag[1d:1h]) == $cvs_version or last_over_time(docker_version_tag[1d:1h]) * (1 - ($cvs_version > bool 0)) > 0))",
+          "legendFormat": "Validity % (every cause, camera-health pools)",
           "refId": "A",
           "interval": "1d",
           "range": true
@@ -470,9 +534,21 @@
             "uid": "PBFA97CFB590B2093"
           },
           "editorMode": "code",
-          "expr": "avg(avg_over_time((((cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"} unless on(pool_name, site_name, environment) (max by (pool_name, site_name, environment) (((max_over_time(cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[4m] offset -3m) > 0) and on(pool_name, site_name, environment, camera_id) (changes(push_time_seconds{name=\"cvs_camera_health_state\", environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[6m] offset -3m) > 0))) and on(pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"} == 0))) and on(pool_name, site_name, environment) group by (pool_name, site_name, environment) (cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"})) and on(pool_name, site_name, environment) (docker_version_tag == $cvs_version or docker_version_tag * (1 - ($cvs_version > bool 0)) > 0))[1d:5m]) * 100)",
+          "expr": "avg(avg_over_time(((max by (pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}) unless on(pool_name, site_name, environment) (max by (pool_name, site_name, environment) (((max_over_time(cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[4m] offset -3m) > 0) and on(pool_name, site_name, environment, camera_id) (changes(push_time_seconds{name=\"cvs_camera_health_state\", environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[6m] offset -3m) > 0))) and on(pool_name, site_name, environment) (max by (pool_name, site_name, environment) (cvs:swimmer_valid:bool{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}) == 0))) and on(pool_name, site_name, environment) group by (pool_name, site_name, environment) (cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}))[1d:5m]) * 100 and on(pool_name, site_name, environment) (last_over_time(docker_version_tag[1d:1h]) == $cvs_version or last_over_time(docker_version_tag[1d:1h]) * (1 - ($cvs_version > bool 0)) > 0))",
           "legendFormat": "Validity % (camera/LAN time removed)",
           "refId": "B",
+          "interval": "1d",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "editorMode": "code",
+          "expr": "count(count by (pool_name, site_name, environment) (max_over_time(swimmer_count{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}[1d:1h])) and on(pool_name, site_name, environment) group by (pool_name, site_name, environment) (max_over_time(cvs_camera_health_state{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\"}[1d:1h]))) / count(count by (pool_name, site_name, environment) (max_over_time(swimmer_count{environment=~\"$server\", site_name=~\"$site_name\", pool_name=~\"$pool_name\", pool_state=~\"$pool_state\", group=~\"$deploy_group\", under_maintenance=~\"$under_maintenance\"}[1d:1h]))) * 100",
+          "legendFormat": "% of pools reporting camera health",
+          "refId": "D",
           "interval": "1d",
           "range": true
         }
@@ -488,10 +564,10 @@
         "uid": "PBFA97CFB590B2093"
       },
       "gridPos": {
-        "h": 11,
+        "h": 10,
         "w": 24,
         "x": 0,
-        "y": 13
+        "y": 14
       },
       "fieldConfig": {
         "defaults": {

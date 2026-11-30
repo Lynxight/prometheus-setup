@@ -222,12 +222,30 @@ POOL_CAMERA_FAULT = f"max {BY_POOL} ({CAMERA_FAULT_REPORTED})"
 # camera/LAN panels leave the others out. Frame rate is not used in the gauge's place: it says that frames
 # stopped, not whether the camera or our software stopped them.
 POOL_REPORTS_CAMERA_HEALTH = f"group {BY_POOL} ({CAMERA_HEALTH})"
+# One validity series per pool. When a label of a pool's series changes, as when its server moves deploy group, the
+# old and the new series overlap for a few minutes. Averaged per series, the old one would count as a second pool,
+# and its only minutes inside the camera-health window, taken while the pool restarts, read 0 %.
+VALID_PER_POOL = f"max {BY_POOL} ({VALID})"
+# The every-cause validity samples of the pools that report camera health, so that it can be read against the
+# number below: averaged over the same pools and samples, taking camera/LAN time out can only raise validity.
+VALID_WITH_CAMERA_HEALTH = f"({VALID_PER_POOL} and {ON_POOL} {POOL_REPORTS_CAMERA_HEALTH})"
 # The validity samples of the pools that report camera health, once the invalid ones with a camera/LAN fault are
 # taken out.
 VALID_WITHOUT_CAMERA_TIME = (
-    f"((({VALID} unless {ON_POOL} ({POOL_CAMERA_FAULT} and {ON_POOL} ({VALID} == 0))) "
-    f"and {ON_POOL} {POOL_REPORTS_CAMERA_HEALTH}) and {ON_POOL} {VERSION})"
+    f"(({VALID_PER_POOL} unless {ON_POOL} ({POOL_CAMERA_FAULT} and {ON_POOL} ({VALID_PER_POOL} == 0))) "
+    f"and {ON_POOL} {POOL_REPORTS_CAMERA_HEALTH})"
 )
+
+
+def per_pool_version(window):
+    """The CVS-version filter for a pool's average over `window`, by the last version the pool reported in it, read
+    hourly. Joined to every 5-minute sample of the window instead, or read from every raw sample of it, it made
+    these panels' queries several seconds slower on the production Prometheus; the version at the end of the window
+    alone would drop a pool whose host was silent at that moment."""
+    version_tag = f"last_over_time(docker_version_tag[{window}:1h])"
+    return (f"and {ON_POOL} ({version_tag} == $cvs_version or "
+            f"{version_tag} * (1 - ($cvs_version > bool 0)) > 0)")
+
 
 HOST = 'environment=~"$server", group=~"$deploy_group"'
 BOOT_TIME = f'node_boot_time_seconds{{job="nodeexporter", {HOST}}}'
@@ -284,9 +302,9 @@ validity_without_camera_time = per_pool_bargauge(
     "time. The newest three minutes are not yet attributed. The fleet average is the 'Validity % "
     "(camera/LAN time removed)' line of the daily trend beside this panel; it has no bar here because each "
     "query of this expression is slow on the production Prometheus.",
-    grid(0, 1, 12, 12),
+    grid(0, 1, 12, 13),
     None,
-    f"sort(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[$__range:5m]) * 100)",
+    f"sort(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[$__range:5m]) * 100 {per_pool_version('$__range')})",
     {"color": {"mode": "continuous-RdYlGr"}, "thresholds": thresholds(RED_YELLOW_GREEN_80_95), "unit": "percent",
      "decimals": 1, "min": 0, "max": 100},
     BAR_SIZES,
@@ -310,12 +328,15 @@ camera_health_coverage = {
 validity_by_cause_trend = {
     "id": 24, "type": "timeseries",
     "title": "Daily Trend: Validity counting every cause vs camera/LAN time removed (overall avg)",
-    "description": "Daily overall averages. 'Validity % (every cause)' is the swimmer-count validity. 'Validity % "
-                   "(camera/LAN time removed)' is the same number once invalid time with a camera/LAN fault is taken "
-                   "out of the day, averaged over the pools that report camera health (the count above this "
-                   "panel); the every-cause line averages every selected pool. While both cover the same pools, "
-                   "the gap between the two lines is the validity lost to camera/LAN faults.",
-    "datasource": DS, "gridPos": grid(12, 4, 12, 9),
+    "description": "Daily overall averages, one value per pool. 'Validity % (every cause, all pools)' is the "
+                   "swimmer-count validity of every selected pool. 'Validity % (every cause, camera-health pools)' "
+                   "is the same number for the pools that report camera health only, and 'Validity % (camera/LAN "
+                   "time removed)' is that number once invalid time with a camera/LAN fault is taken out of the "
+                   "day. The last two cover the same pools and samples, so the gap between them is the validity "
+                   "lost to camera/LAN faults. '% of pools reporting camera health' (dashed, right axis) is the "
+                   "share of the selected pools that those two lines average that day: while it is small, they "
+                   "describe those pools, not the fleet.",
+    "datasource": DS, "gridPos": grid(12, 4, 12, 10),
     "fieldConfig": {
         "defaults": {
             "color": {"mode": "palette-classic"},
@@ -324,16 +345,33 @@ validity_by_cause_trend = {
             "unit": "percent",
         },
         "overrides": [
-            fixed_color("Validity % (every cause)", "green"),
+            fixed_color("Validity % (every cause, all pools)", "purple"),
+            fixed_color("Validity % (every cause, camera-health pools)", "green"),
             fixed_color("Validity % (camera/LAN time removed)", "blue"),
+            {
+                "matcher": {"id": "byName", "options": "% of pools reporting camera health"},
+                "properties": [
+                    {"id": "min", "value": 0},
+                    {"id": "max", "value": 100},
+                    {"id": "custom.axisPlacement", "value": "right"},
+                    {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}},
+                    {"id": "color", "value": {"fixedColor": "text", "mode": "fixed"}},
+                ],
+            },
         ],
     },
     "options": {"legend": TABLE_LEGEND, "tooltip": MULTI_TOOLTIP},
     "targets": [
-        target("A", f"avg(avg_over_time({VALID_SAMPLES}[1d:5m]) * 100)", "Validity % (every cause)",
-               interval="1d", range=True),
-        target("B", f"avg(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[1d:5m]) * 100)",
+        target("C", f"avg(avg_over_time({VALID_PER_POOL}[1d:5m]) * 100 {per_pool_version('1d')})",
+               "Validity % (every cause, all pools)", interval="1d", range=True),
+        target("A", f"avg(avg_over_time({VALID_WITH_CAMERA_HEALTH}[1d:5m]) * 100 {per_pool_version('1d')})",
+               "Validity % (every cause, camera-health pools)", interval="1d", range=True),
+        target("B", f"avg(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[1d:5m]) * 100 {per_pool_version('1d')})",
                "Validity % (camera/LAN time removed)", interval="1d", range=True),
+        target("D", f"count(count {BY_POOL} (max_over_time({SWIMMER_COUNT}[1d:1h])) and {ON_POOL} "
+                    f"group {BY_POOL} (max_over_time({CAMERA_HEALTH}[1d:1h]))) "
+                    f"/ count(count {BY_POOL} (max_over_time({SWIMMER_COUNT}[1d:1h]))) * 100",
+               "% of pools reporting camera health", interval="1d", range=True),
     ],
 }
 
@@ -348,7 +386,7 @@ hosts_table = {
                    "least one CPU package thermal-throttle event, the CPU's own signal that it is too hot. "
                    "'lowest pool validity %' = the swimmer-count validity of the host's worst selected pool. Sort "
                    "by throttling to see whether downtime follows heat.",
-    "datasource": DS, "gridPos": grid(0, 13, 24, 11),
+    "datasource": DS, "gridPos": grid(0, 14, 24, 10),
     "fieldConfig": {
         "defaults": {"custom": {"filterable": True}, "decimals": 1},
         "overrides": [
