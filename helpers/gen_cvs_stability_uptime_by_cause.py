@@ -11,6 +11,7 @@ never renumber existing ones.
 import json
 import os
 import pathlib
+import re
 
 # The Prometheus datasource provisioned with a fixed uid in grafana/provisioning/datasources/datasource.yml.
 DS = {"type": "prometheus", "uid": "PBFA97CFB590B2093"}
@@ -221,12 +222,30 @@ POOL_CAMERA_FAULT = f"max {BY_POOL} ({CAMERA_FAULT_REPORTED})"
 # camera/LAN panels leave the others out. Frame rate is not used in the gauge's place: it says that frames
 # stopped, not whether the camera or our software stopped them.
 POOL_REPORTS_CAMERA_HEALTH = f"group {BY_POOL} ({CAMERA_HEALTH})"
+# One validity series per pool. When a label of a pool's series changes, as when its server moves deploy group, the
+# old and the new series overlap for a few minutes. Averaged per series, the old one would count as a second pool,
+# and its only minutes inside the camera-health window, taken while the pool restarts, read 0 %.
+VALID_PER_POOL = f"max {BY_POOL} ({VALID})"
+# The every-cause validity samples of the pools that report camera health, so that it can be read against the
+# number below: averaged over the same pools and samples, taking camera/LAN time out can only raise validity.
+VALID_WITH_CAMERA_HEALTH = f"({VALID_PER_POOL} and {ON_POOL} {POOL_REPORTS_CAMERA_HEALTH})"
 # The validity samples of the pools that report camera health, once the invalid ones with a camera/LAN fault are
 # taken out.
 VALID_WITHOUT_CAMERA_TIME = (
-    f"((({VALID} unless {ON_POOL} ({POOL_CAMERA_FAULT} and {ON_POOL} ({VALID} == 0))) "
-    f"and {ON_POOL} {POOL_REPORTS_CAMERA_HEALTH}) and {ON_POOL} {VERSION})"
+    f"(({VALID_PER_POOL} unless {ON_POOL} ({POOL_CAMERA_FAULT} and {ON_POOL} ({VALID_PER_POOL} == 0))) "
+    f"and {ON_POOL} {POOL_REPORTS_CAMERA_HEALTH})"
 )
+
+
+def per_pool_version(window):
+    """The CVS-version filter for a pool's average over `window`, by the last version the pool reported in it, read
+    hourly. Joined to every 5-minute sample of the window instead, or read from every raw sample of it, it made
+    these panels' queries several seconds slower on the production Prometheus; the version at the end of the window
+    alone would drop a pool whose host was silent at that moment."""
+    version_tag = f"last_over_time(docker_version_tag[{window}:1h])"
+    return (f"and {ON_POOL} ({version_tag} == $cvs_version or "
+            f"{version_tag} * (1 - ($cvs_version > bool 0)) > 0)")
+
 
 HOST = 'environment=~"$server", group=~"$deploy_group"'
 BOOT_TIME = f'node_boot_time_seconds{{job="nodeexporter", {HOST}}}'
@@ -241,9 +260,11 @@ HOST_ABSENT = (
     f"clamp_min(1 - count_over_time((count by (environment) ({BOOT_TIME}))[$__range:5m]) "
     f"/ scalar(count_over_time(count({FLEET_BOOT_TIME})[$__range:5m])), 0) * 100"
 )
-# The boot time also moves by seconds when the clock is stepped; a reboot moves it by more than 2 minutes.
+# The boot time also moves by seconds when the clock is stepped; a reboot moves it by more than REBOOT_SECONDS.
+REBOOT_SECONDS = 60
 HOST_REBOOTS = (
-    f"max by (environment) (sum_over_time((({BOOT_TIME} - last_over_time({BOOT_TIME}[1d] offset 5m)) > bool 120)"
+    f"max by (environment) (sum_over_time((({BOOT_TIME} - last_over_time({BOOT_TIME}[1d] offset 5m)) "
+    f"> bool {REBOOT_SECONDS})"
     f"[$__range:5m]))"
 )
 # temp1 of a coretemp chip is the CPU package sensor: one series per package. The per-core sensors are about
@@ -292,9 +313,9 @@ validity_without_camera_time = per_pool_bargauge(
     "time. The newest three minutes are not yet attributed. The fleet average is the 'Validity % "
     "(camera/LAN time removed)' line of the daily trend beside this panel; it has no bar here because each "
     "query of this expression is slow on the production Prometheus.",
-    grid(0, 1, 12, 12),
+    grid(0, 1, 12, 13),
     None,
-    f"sort(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[$__range:5m]) * 100)",
+    f"sort(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[$__range:5m]) * 100 {per_pool_version('$__range')})",
     {"color": {"mode": "continuous-RdYlGr"}, "thresholds": thresholds(RED_YELLOW_GREEN_80_95), "unit": "percent",
      "decimals": 1, "min": 0, "max": 100},
     BAR_SIZES,
@@ -318,12 +339,15 @@ camera_health_coverage = {
 validity_by_cause_trend = {
     "id": 24, "type": "timeseries",
     "title": "Daily Trend: Validity counting every cause vs camera/LAN time removed (overall avg)",
-    "description": "Daily overall averages. 'Validity % (every cause)' is the swimmer-count validity. 'Validity % "
-                   "(camera/LAN time removed)' is the same number once invalid time with a camera/LAN fault is taken "
-                   "out of the day, averaged over the pools that report camera health (the count above this "
-                   "panel); the every-cause line averages every selected pool. While both cover the same pools, "
-                   "the gap between the two lines is the validity lost to camera/LAN faults.",
-    "datasource": DS, "gridPos": grid(12, 4, 12, 9),
+    "description": "Daily overall averages, one value per pool. 'Validity % (every cause, all pools)' is the "
+                   "swimmer-count validity of every selected pool. 'Validity % (every cause, camera-health pools)' "
+                   "is the same number for the pools that report camera health only, and 'Validity % (camera/LAN "
+                   "time removed)' is that number once invalid time with a camera/LAN fault is taken out of the "
+                   "day. The last two cover the same pools and samples, so the gap between them is the validity "
+                   "lost to camera/LAN faults. '% of pools reporting camera health' (dashed, right axis) is the "
+                   "share of the selected pools that those two lines average that day: while it is small, they "
+                   "describe those pools, not the fleet.",
+    "datasource": DS, "gridPos": grid(12, 4, 12, 10),
     "fieldConfig": {
         "defaults": {
             "color": {"mode": "palette-classic"},
@@ -332,16 +356,33 @@ validity_by_cause_trend = {
             "unit": "percent",
         },
         "overrides": [
-            fixed_color("Validity % (every cause)", "green"),
+            fixed_color("Validity % (every cause, all pools)", "purple"),
+            fixed_color("Validity % (every cause, camera-health pools)", "green"),
             fixed_color("Validity % (camera/LAN time removed)", "blue"),
+            {
+                "matcher": {"id": "byName", "options": "% of pools reporting camera health"},
+                "properties": [
+                    {"id": "min", "value": 0},
+                    {"id": "max", "value": 100},
+                    {"id": "custom.axisPlacement", "value": "right"},
+                    {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}},
+                    {"id": "color", "value": {"fixedColor": "text", "mode": "fixed"}},
+                ],
+            },
         ],
     },
     "options": {"legend": TABLE_LEGEND, "tooltip": MULTI_TOOLTIP},
     "targets": [
-        target("A", f"avg(avg_over_time({VALID_SAMPLES}[1d:5m]) * 100)", "Validity % (every cause)",
-               interval="1d", range=True),
-        target("B", f"avg(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[1d:5m]) * 100)",
+        target("C", f"avg(avg_over_time({VALID_PER_POOL}[1d:5m]) * 100 {per_pool_version('1d')})",
+               "Validity % (every cause, all pools)", interval="1d", range=True),
+        target("A", f"avg(avg_over_time({VALID_WITH_CAMERA_HEALTH}[1d:5m]) * 100 {per_pool_version('1d')})",
+               "Validity % (every cause, camera-health pools)", interval="1d", range=True),
+        target("B", f"avg(avg_over_time({VALID_WITHOUT_CAMERA_TIME}[1d:5m]) * 100 {per_pool_version('1d')})",
                "Validity % (camera/LAN time removed)", interval="1d", range=True),
+        target("D", f"count(count {BY_POOL} (max_over_time({SWIMMER_COUNT}[1d:1h])) and {ON_POOL} "
+                    f"group {BY_POOL} (max_over_time({CAMERA_HEALTH}[1d:1h]))) "
+                    f"/ count(count {BY_POOL} (max_over_time({SWIMMER_COUNT}[1d:1h]))) * 100",
+               "% of pools reporting camera health", interval="1d", range=True),
     ],
 }
 
@@ -352,11 +393,11 @@ hosts_table = {
                    "of the range and gaps in the cloud's own data do not count, nor do the nightly monitoring "
                    "restart and gaps under 5 minutes; internet and power/host outages are not told apart here, and "
                    "a host silent for the whole range has no row). 'reboots' = times the boot time moved by more "
-                   "than 2 minutes. '% of 5 min with throttling' = share of the range's 5-minute steps with at "
+                   "than 60 seconds. '% of 5 min with throttling' = share of the range's 5-minute steps with at "
                    "least one CPU package thermal-throttle event, the CPU's own signal that it is too hot. "
                    "'lowest pool validity %' = the swimmer-count validity of the host's worst selected pool. Sort "
                    "by throttling to see whether downtime follows heat.",
-    "datasource": DS, "gridPos": grid(0, 13, 24, 11),
+    "datasource": DS, "gridPos": grid(0, 14, 24, 10),
     "fieldConfig": {
         "defaults": {"custom": {"filterable": True}, "decimals": 1},
         "overrides": [
@@ -404,7 +445,7 @@ host_heat = {
                    f"{MAX_SERVER_LINES} selected servers there is a pair of lines per server; with more, the "
                    "hottest and the median server temperature and the servers' average throttling share. Compare "
                    "with the validity panel beside it.",
-    "datasource": DS, "gridPos": grid(0, 25, 12, 9),
+    "datasource": DS, "gridPos": grid(0, 26, 12, 9),
     "fieldConfig": {
         "defaults": {"color": {"mode": "palette-classic"}, "custom": LINES_NO_POINTS, "unit": "celsius"},
         "overrides": [
@@ -433,7 +474,7 @@ pool_validity_over_time = {
                    f"beside it. With up to {MAX_SERVER_LINES} selected servers there is a line per pool, and a gap "
                    "= the pool was under maintenance or its host was absent; with more, one line: the average "
                    "over the selected pools.",
-    "datasource": DS, "gridPos": grid(12, 25, 12, 9),
+    "datasource": DS, "gridPos": grid(12, 26, 12, 9),
     "fieldConfig": {
         "defaults": {"color": {"mode": "palette-classic"}, "custom": LINES_NO_POINTS, "unit": "percent",
                      "min": 0, "max": 100},
@@ -449,7 +490,308 @@ pool_validity_over_time = {
     ],
 }
 
-UPTIME_BY_CAUSE_ROW_HEIGHT = 25
+# --- Downtime split by cause (AT-2102) ------------------------------------------------------------------------
+# https://lynxight.atlassian.net/browse/AT-2102
+#
+# Each pool's downtime in a UTC day is divided among causes, testing them in this order and giving each 5-minute
+# step to the first that matches (Anat's table, "Order and rules"):
+#   1. not measured      the pool's server has no node-exporter sample in that day or the day before, or the
+#                        server reported and the pool did not
+#   2. server dead       the server reported in the day before but not in this day: the steps neither reported
+#   3. camera            the pool was invalid while a camera of it reported a fault (cvs_camera_health_state; a
+#                        pool whose CVS does not report it has no camera test, so its invalid steps go to the
+#                        tests after this one); split
+#                        into switch/uplink when at least 80% of the server's cameras were faulty at that step,
+#                        and camera hardware otherwise (rows 7 and 8 of Anat's order, which tests camera faults by
+#                        frame rate after the log-named stall of row 3; with camera health in Prometheus, rows 3, 7
+#                        and 8 are one test, kept before the reboot)
+#   4. reboot            the server booted (boot time moved by more than REBOOT_SECONDS) in the day, the last
+#                        sample before it or the first after it: the steps that neither reported; plus the invalid
+#                        steps in the REBOOT_RECOVERY_SECONDS after a boot
+#   5. site unreachable  the server did not reboot: the steps that neither reported
+#   6. unknown           the rest of the invalid steps
+# Anat's order has a crash loop (container restarts above the fleet's 99th percentile) before the reboot. It is left
+# out: a crash loop is a symptom, not a cause, so its steps go to the tests after it.
+# Downtime is a 5-minute step outside 02:00-04:00 UTC (the nightly restart) in which the pool either reported an
+# invalid swimmer count (cvs:swimmer_valid:bool 0) or did not report at all. A pool counts on a day when it
+# reported in that day or the day before (POOL_KNOWN_LOOKBACK). Steps the pool spent in maintenance
+# (cvs_maintenance_mode 1) are not downtime. Each bucket is a count of steps, and the buckets add up to the
+# downtime by construction (see the formulas below), so no step is counted twice.
+#
+# Every expression is evaluated at the end of a UTC day, over the day before it: a range query with a 1-day step
+# draws one point per day, and the per-pool table sums the days with a [$__range:1d] subquery, both aligned to
+# 00:00 UTC.
+
+DAY_STEP = "5m"
+STEP_HOURS = 5 / 60
+# 288 five-minute steps in a day, less the 24 between 02:00 and 04:00 UTC.
+DAYTIME_STEPS_PER_DAY = 264
+NIGHTLY_RESTART_EXCLUDED = "on() (hour() < 2 or hour() >= 4)"
+POOL_KNOWN_LOOKBACK = "2d"
+# A pool takes some minutes to report a valid swimmer count after its server boots; invalid steps in that time are
+# the reboot's.
+REBOOT_RECOVERY_SECONDS = 15 * 60
+# Anat's table: 80% or more of a server's cameras faulty at the same step is shared equipment, not the cameras.
+SHARED_CAMERA_EQUIPMENT_SHARE = 0.8
+
+# The version filter on the pools known that day: the pool's latest docker_version_tag, as its server may be silent
+# at the end of the day.
+# Presence and boot times over a day or two are read on the 5-minute grid ([2d:5m]) rather than from every raw sample
+# ([2d]): the same answer for series reported every few seconds, at a fraction of the samples loaded.
+VERSION_KNOWN = VERSION.replace(
+    "docker_version_tag", f"last_over_time(docker_version_tag[{POOL_KNOWN_LOOKBACK}:{DAY_STEP}])")
+POOLS_KNOWN = (
+    f"(group {BY_POOL} (last_over_time({SWIMMER_COUNT}[{POOL_KNOWN_LOOKBACK}:{DAY_STEP}])) "
+    f"and {ON_POOL} {VERSION_KNOWN})"
+)
+POOLS_KNOWN_ZERO = f"({POOLS_KNOWN} * 0)"
+
+
+def day_steps(step_expr):
+    """The number of 5-minute steps in the day, outside the nightly restart, at which step_expr had a sample."""
+    return f"sum_over_time(({step_expr} and {NIGHTLY_RESTART_EXCLUDED})[1d:{DAY_STEP}])"
+
+
+def per_known_pool(pool_expr):
+    """pool_expr for each known pool, 0 where it has no sample."""
+    return f"(({pool_expr} and {ON_POOL} {POOLS_KNOWN}) or {POOLS_KNOWN_ZERO})"
+
+
+def per_known_pool_of_host(host_expr):
+    """host_expr (by environment) for each known pool of the host, 0 where the host has no sample."""
+    return f"(({POOLS_KNOWN_ZERO} + on(environment) group_left {host_expr}) or {POOLS_KNOWN_ZERO})"
+
+
+def known_pool_flag(pool_filter_expr):
+    """1 for each known pool that pool_filter_expr keeps, 0 for the others."""
+    return f"((({POOLS_KNOWN_ZERO} + 1) and {ON_POOL} {pool_filter_expr}) or {POOLS_KNOWN_ZERO})"
+
+
+# Step samples, all by pool or by host.
+POOL_REPORTED = f"group {BY_POOL} ({SWIMMER_COUNT})"
+HOST_REPORTED = f"group by (environment) ({BOOT_TIME})"
+POOL_INVALID = f"group {BY_POOL} ({VALID} == 0)"
+SERVER_HOST = 'environment=~"$server"'
+CAMERA_LABELS = "environment, site_name, pool_name, camera_id"
+SERVER_CAMERA_HEALTH = f"cvs_camera_health_state{{{SERVER_HOST}}}"
+# Every camera of the server, in every pool, whatever the pool filters: the share of faulty cameras is the server's.
+SERVER_CAMERA_FAULT = (
+    f"group by ({CAMERA_LABELS}) ((max_over_time({SERVER_CAMERA_HEALTH}[4m] offset -3m) > 0) "
+    f"and {ON_CAMERA} "
+    f'(changes(push_time_seconds{{name="cvs_camera_health_state", {SERVER_HOST}}}[6m] offset -3m) > 0))'
+)
+SERVER_CAMERAS = f"group by ({CAMERA_LABELS}) ({SERVER_CAMERA_HEALTH})"
+SHARED_CAMERA_EQUIPMENT_HOSTS = (
+    f"((count by (environment) ({SERVER_CAMERA_FAULT}) / count by (environment) ({SERVER_CAMERAS})) "
+    f">= {SHARED_CAMERA_EQUIPMENT_SHARE})"
+)
+POOL_INVALID_WITH_CAMERA_FAULT = f"({POOL_INVALID} and {ON_POOL} {POOL_CAMERA_FAULT})"
+POOL_INVALID_AFTER_BOOT = (
+    f"(({POOL_INVALID} unless {ON_POOL} {POOL_CAMERA_FAULT}) "
+    f"and on(environment) ((time() - {BOOT_TIME}) < {REBOOT_RECOVERY_SECONDS}))"
+)
+
+# Steps of the day, per known pool.
+REPORTED_STEPS = per_known_pool(day_steps(POOL_REPORTED))
+REPORTED_WITH_HOST_STEPS = per_known_pool(day_steps(f"({POOL_REPORTED} and on(environment) {HOST_REPORTED})"))
+HOST_REPORTED_STEPS = per_known_pool_of_host(day_steps(HOST_REPORTED))
+INVALID_STEPS = per_known_pool(day_steps(POOL_INVALID))
+CAMERA_SHARED_EQUIPMENT_STEPS = per_known_pool(day_steps(
+    f"({POOL_INVALID_WITH_CAMERA_FAULT} and on(environment) {SHARED_CAMERA_EQUIPMENT_HOSTS})"))
+CAMERA_HARDWARE_STEPS = per_known_pool(day_steps(
+    f"({POOL_INVALID_WITH_CAMERA_FAULT} unless on(environment) {SHARED_CAMERA_EQUIPMENT_HOSTS})"))
+INVALID_AFTER_BOOT_STEPS = per_known_pool(day_steps(POOL_INVALID_AFTER_BOOT))
+# The pool did not report: in steps the host reported, and in steps neither reported.
+UNREPORTED_STEPS = f"({DAYTIME_STEPS_PER_DAY} - {REPORTED_STEPS})"
+UNREPORTED_WITH_HOST_STEPS = f"({HOST_REPORTED_STEPS} - {REPORTED_WITH_HOST_STEPS})"
+UNREPORTED_WITHOUT_HOST_STEPS = f"({UNREPORTED_STEPS} - {UNREPORTED_WITH_HOST_STEPS})"
+DOWNTIME_STEPS = f"({UNREPORTED_STEPS} + {INVALID_STEPS})"
+
+# Per-day host tests, 1 or 0 per known pool.
+HOST_SEEN_IN_TWO_DAYS = f"last_over_time({BOOT_TIME}[2d:{DAY_STEP}])"
+HOST_SEEN_IN_DAY = f"last_over_time({BOOT_TIME}[1d:{DAY_STEP}])"
+IS_HOST_UNMEASURED = known_pool_flag(f"({POOLS_KNOWN} unless on(environment) {HOST_SEEN_IN_TWO_DAYS})")
+IS_HOST_MEASURED = f"(1 - {IS_HOST_UNMEASURED})"
+IS_HOST_DEAD = known_pool_flag(
+    f"(({POOLS_KNOWN} and on(environment) {HOST_SEEN_IN_TWO_DAYS}) unless on(environment) {HOST_SEEN_IN_DAY})")
+IS_HOST_ALIVE = known_pool_flag(f"({POOLS_KNOWN} and on(environment) {HOST_SEEN_IN_DAY})")
+# Boot times only grow, so the boot time before the day is the largest of the day before, and the one after it the
+# smallest of the day after: a gap that ends with a boot the next morning is a reboot of this day's gap too.
+BOOT_TIME_BEFORE_DAY = (
+    f"(max_over_time({BOOT_TIME}[1d:{DAY_STEP}] offset 1d) or min_over_time({BOOT_TIME}[1d:{DAY_STEP}]))"
+)
+BOOT_TIME_AFTER_DAY = (
+    f"(min_over_time({BOOT_TIME}[1d:{DAY_STEP}] offset -1d) or max_over_time({BOOT_TIME}[1d:{DAY_STEP}]))"
+)
+IS_REBOOTED = known_pool_flag(
+    f"({POOLS_KNOWN} and on(environment) "
+    f"(max by (environment) ({BOOT_TIME_AFTER_DAY} - {BOOT_TIME_BEFORE_DAY}) > {REBOOT_SECONDS}))"
+)
+CAMERA_STEPS = f"({CAMERA_SHARED_EQUIPMENT_STEPS} + {CAMERA_HARDWARE_STEPS})"
+
+# The buckets, in steps. Their sum is DOWNTIME_STEPS for every pool:
+#   host unmeasured:            NOT_MEASURED = unreported + invalid
+#   measured, dead:             unreported with host (0, as the host reported no step) + dead + camera + unknown
+#   measured, alive:            unreported with host + camera + reboot + site unreachable + unknown
+DOWNTIME_BUCKET_STEPS = [
+    ("Not measured", "#8F8F8F",
+     f"({IS_HOST_UNMEASURED} * {DOWNTIME_STEPS} + {IS_HOST_MEASURED} * {UNREPORTED_WITH_HOST_STEPS})"),
+    ("Server dead", "dark-red", f"({IS_HOST_DEAD} * {UNREPORTED_WITHOUT_HOST_STEPS})"),
+    ("Camera: switch/uplink", "dark-orange", f"({IS_HOST_MEASURED} * {CAMERA_SHARED_EQUIPMENT_STEPS})"),
+    ("Camera: camera hardware", "orange", f"({IS_HOST_MEASURED} * {CAMERA_HARDWARE_STEPS})"),
+    ("Reboot", "blue",
+     f"({IS_HOST_ALIVE} * ({INVALID_AFTER_BOOT_STEPS} + {IS_REBOOTED} * {UNREPORTED_WITHOUT_HOST_STEPS}))"),
+    ("Site unreachable", "yellow",
+     f"({IS_HOST_ALIVE} * (1 - {IS_REBOOTED}) * {UNREPORTED_WITHOUT_HOST_STEPS})"),
+    ("Unknown", "red",
+     f"({IS_HOST_MEASURED} * ({INVALID_STEPS} - {CAMERA_STEPS} - {IS_HOST_ALIVE} * {INVALID_AFTER_BOOT_STEPS}))"),
+]
+
+
+def day_hours(steps_expr):
+    return f"({steps_expr} * {STEP_HOURS})"
+
+
+def range_hours(steps_expr):
+    """The hours of every whole UTC day that ends in the selected range."""
+    return f"sum_over_time({day_hours(steps_expr)}[$__range:1d])"
+
+
+DOWNTIME_BUCKET_REFS = "BCDEFGHI"
+downtime_by_cause_table = {
+    "id": 31, "type": "table", "title": "Downtime split by cause (per pool, hours)",
+    "description": "Each selected pool's downtime in the whole UTC days of the selected range, in hours, divided "
+                   "among causes tested in this order, each 5-minute step going to the first that matches: not "
+                   "measured (the server has no node-exporter data that day or the day before, or the server "
+                   "reported and the pool did not), server dead (the server reported the day before but not that "
+                   "day), camera (a camera of the pool reported a fault; switch/uplink when 80% or more of the "
+                   "server's cameras did at that step, camera hardware otherwise; a pool whose CVS does not report "
+                   "cvs_camera_health_state has no camera test), reboot (the "
+                   f"server's boot time moved by more than {REBOOT_SECONDS} s around that day: its silent steps, and "
+                   "invalid steps in the 15 minutes after a boot), site unreachable (silent steps without a reboot), "
+                   "unknown (the rest). Downtime = 5-minute steps outside 02:00-04:00 UTC with an invalid swimmer "
+                   "count or no report from the pool; maintenance is not downtime. A pool counts on a day when it "
+                   "reported that day or the day before. The day in progress is not included. Prometheus only: "
+                   "the WHY behind a reboot or an unknown step is in the signals table below.",
+    "datasource": DS, "gridPos": grid(0, 25, 24, 11),
+    "fieldConfig": {
+        "defaults": {"custom": {"filterable": True}, "decimals": 1, "unit": "h"},
+        "overrides": [
+            hide("Time"),
+            rename("environment", "server"),
+            rename("Value #A", "downtime"),
+            *[rename(f"Value #{ref}", bucket_name)
+              for ref, (bucket_name, _color, _steps) in zip(DOWNTIME_BUCKET_REFS, DOWNTIME_BUCKET_STEPS)],
+        ],
+    },
+    "options": {"showHeader": True, "sortBy": [{"desc": True, "displayName": "downtime"}]},
+    "targets": [
+        target("A", range_hours(DOWNTIME_STEPS), "", format="table", instant=True),
+        *[target(ref, range_hours(bucket_steps), "", format="table", instant=True)
+          for ref, (_bucket_name, _color, bucket_steps) in zip(DOWNTIME_BUCKET_REFS, DOWNTIME_BUCKET_STEPS)],
+    ],
+    "transformations": [
+        {"id": "merge", "options": {}},
+        {"id": "organize", "options": {"indexByName": {
+            "site_name": 0, "pool_name": 1, "environment": 2, "Value #A": 3,
+            **{f"Value #{ref}": 4 + index for index, ref in enumerate(DOWNTIME_BUCKET_REFS)}}}},
+    ],
+}
+
+downtime_by_cause_trend = {
+    "id": 32, "type": "timeseries", "title": "Daily downtime by cause (all selected pools, hours)",
+    "description": "The selected pools' downtime of each UTC day, in hours, stacked by cause; the causes and their "
+                   "order are those of the table above. A point is drawn at the end of its day.",
+    "datasource": DS, "gridPos": grid(0, 36, 24, 9),
+    "fieldConfig": {
+        "defaults": {
+            "custom": {"drawStyle": "bars", "fillOpacity": 80, "lineWidth": 1, "stacking": {"mode": "normal"},
+                       "showPoints": "never"},
+            "unit": "h", "min": 0,
+        },
+        "overrides": [fixed_color(bucket_name, color) for bucket_name, color, _steps in DOWNTIME_BUCKET_STEPS],
+    },
+    "options": {"legend": {"calcs": ["sum"], "displayMode": "table", "placement": "right", "showLegend": True},
+                "tooltip": MULTI_TOOLTIP},
+    "targets": [
+        target(ref, f"sum({day_hours(bucket_steps)})", bucket_name, range=True, interval="1d")
+        for ref, (bucket_name, _color, bucket_steps) in zip(DOWNTIME_BUCKET_REFS, DOWNTIME_BUCKET_STEPS)
+    ],
+}
+
+# The WHY signals (AT-2101): what the CVS reported to Prometheus in the range, per server. A cause that occurs at
+# the same rate on days without downtime is background (Anat's table: ~540 DNS errors a day on 15 servers), so each
+# count is the rise above the server's own count in the window of the same length before the range.
+
+
+def counter_rise(count_expr):
+    """count_expr over the range, less the same count over the window before it, at least 0. A server whose CVS
+    does not push the metric has no value (not measured); one that pushes it and had no failure has 0."""
+    # The window is [$__range], or a subquery over it such as [$__range:1m]
+    baseline_expr = re.sub(r"(\[\$__range(?::\w+)?\])", r"\1 offset $__range", count_expr)
+    return f"clamp_min({count_expr} - ({baseline_expr} or {count_expr} * 0), 0)"
+
+
+WHY_SIGNALS = [
+    # A minute counts if the gauge was 1 at any time in it: a GPU that fails every few seconds flips the gauge
+    # between 0 and 1, and its value at one moment of the minute would count only some of those minutes.
+    ("GPU failing (minutes)", f"sum by (environment) (sum_over_time(max_over_time(detection_gpu_failed"
+                              f"{{{SERVER_HOST}}}[1m])[$__range:1m]))"),
+    ("DNS lookup failures", f'sum by (environment) (increase(cvs_test_connection_failed{{{SERVER_HOST}, '
+                            f'error="gaierror"}}[$__range]))'),
+    ("Port 53 unreachable", f'sum by (environment) (increase(cvs_test_connection_failed{{{SERVER_HOST}, '
+                            f'port="53"}}[$__range]))'),
+    ("IoT publish failures", f'sum by (environment) (increase(iot_mqtt{{{SERVER_HOST}, error="true"}}'
+                             f'[$__range]))'),
+    ("IoT connect failures", f"sum by (environment) (increase(iot_provision_failure_count{{{SERVER_HOST}}}"
+                             f"[$__range]))"),
+    ("Cloud messages expired", f"sum by (environment) (increase(cloud_outbox_expired{{{SERVER_HOST}}}"
+                               f"[$__range]))"),
+    ("Camera stream errors", f'sum by (environment) (increase(video_stream_error_v2{{{SERVER_HOST}, '
+                             f'exception_name=~"StreamTimeoutError|StreamTerminatedError"}}[$__range]))'),
+    ("Pipeline stalls", f'sum by (environment) (increase(cvs_exc_per_service{{{SERVER_HOST}, '
+                        f'service="VideoStream", exception_name="PipelineStallError"}}[$__range]))'),
+    ("Camera settings push failures", f"sum by (environment) (max_over_time(camera_configurator_failure"
+                                      f"{{{SERVER_HOST}}}[$__range]))"),
+    ("OCR failures", f"sum by (environment) (increase(ocr_failure{{{SERVER_HOST}}}[$__range]))"),
+]
+WHY_SIGNAL_REFS = "ABCDEFGHIJ"
+
+downtime_why_signals_table = {
+    "id": 33, "type": "table", "title": "Downtime signals: rise above the server's baseline (per server)",
+    "description": "For each server with a selected pool, how many more times each failure was reported to "
+                   "Prometheus in the selected range than in the window of the same length before it (0 = no rise). "
+                   "'not measured' = the server's CVS version does not push that metric, or the server pushed "
+                   "nothing. Counts: GPU failing (minutes) = minutes in which Detection's gauge said at any time "
+                   "that the GPU was failing, summed over the server's pools; "
+                   "DNS lookup failures and port 53 = failed hourly connection tests; IoT publish/connect failures "
+                   "and expired cloud messages = the CloudGateway's link to AWS IoT; camera stream errors and "
+                   "pipeline stalls = VideoStream; camera settings push failures = cameras whose last push "
+                   "failed; OCR failures = OCR runs where every attempt failed.",
+    "datasource": DS, "gridPos": grid(0, 45, 24, 10),
+    "fieldConfig": {
+        "defaults": {"custom": {"filterable": True}, "decimals": 0, "noValue": "not measured"},
+        "overrides": [
+            hide("Time"),
+            rename("environment", "server"),
+            *[rename(f"Value #{ref}", signal_name)
+              for ref, (signal_name, _count_expr) in zip(WHY_SIGNAL_REFS, WHY_SIGNALS)],
+        ],
+    },
+    "options": {"showHeader": True},
+    "targets": [
+        target(ref, f"{counter_rise(count_expr)} and on(environment) {SELECTED_POOL_HOSTS}", "", format="table",
+               instant=True)
+        for ref, (_signal_name, count_expr) in zip(WHY_SIGNAL_REFS, WHY_SIGNALS)
+    ],
+    "transformations": [
+        {"id": "merge", "options": {}},
+        {"id": "organize", "options": {"indexByName": {
+            "environment": 0, **{f"Value #{ref}": 1 + index for index, ref in enumerate(WHY_SIGNAL_REFS)}}}},
+    ],
+}
+
+UPTIME_BY_CAUSE_ROW_HEIGHT = 26
 # The Cameras vs Software row is collapsed, so the rows below it start right after its header.
 SWIMMER_COUNT_VALIDITY_Y = UPTIME_BY_CAUSE_ROW_HEIGHT + 1
 
@@ -700,7 +1042,9 @@ video_stream_exceptions_table = exception_table(
 PANELS = [
     row(22, "Uptime by cause: camera/LAN, host absence, heat", 0),
     validity_without_camera_time, camera_health_coverage, validity_by_cause_trend, hosts_table,
-    row(29, "Heat and pool validity over time", 24, [host_heat, pool_validity_over_time]),
+    row(30, "Downtime split by cause (Prometheus only)", 24,
+        [downtime_by_cause_table, downtime_by_cause_trend, downtime_why_signals_table]),
+    row(29, "Heat and pool validity over time", 25, [host_heat, pool_validity_over_time]),
     row(20, "Availability Breakdown: Cameras vs Software", UPTIME_BY_CAUSE_ROW_HEIGHT + 0,
         [camera_availability, software_uptime_gauge, availability_trend, cameras_below_99]),
     row(1, "Swimmer Count Validity", SWIMMER_COUNT_VALIDITY_Y),
